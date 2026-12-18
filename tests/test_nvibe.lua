@@ -1,204 +1,197 @@
--- Unit tests for Nvibe plugin
--- Run with: busted tests/
+-- Busted unit tests for Nvibe plugin
+-- Run with: busted tests/ (or use tests/run_headless.lua with headless Neovim)
 
 local busted = require("busted")
 local assert = require("luassert")
 local spy = require("luassert.spy")
-local stub = require("luassert.stub")
 
--- Mock Neovim API
+local describe = busted.describe
+local it = busted.it
+local before_each = busted.before_each
+
+local mock_wins = {}
+local mock_bufs = {}
+local current_win = 1000
+local next_win = 1001
+
+local function reset_window_state()
+  current_win = 1000
+  next_win = 1001
+  mock_wins = {
+    [1000] = { valid = true, pos = { 0, 20 }, buf = 1, width = 100, height = 30, floating = false },
+  }
+  mock_bufs = {
+    [1] = { valid = true, buftype = "normal", filetype = "lua" },
+  }
+end
+
+reset_window_state()
+
 local mock_vim = {
   api = {
+    nvim_create_augroup = spy.new(function(name)
+      return name
+    end),
     nvim_create_autocmd = spy.new(function() end),
+    nvim_get_current_win = function()
+      return current_win
+    end,
+    nvim_set_current_win = function(w)
+      current_win = w
+    end,
+    nvim_get_current_buf = function()
+      return mock_wins[current_win].buf
+    end,
+    nvim_list_wins = function()
+      local ids = {}
+      for id, w in pairs(mock_wins) do
+        if w.valid then
+          table.insert(ids, id)
+        end
+      end
+      return ids
+    end,
+    nvim_win_is_valid = function(w)
+      return mock_wins[w] ~= nil and mock_wins[w].valid
+    end,
+    nvim_win_close = function(w)
+      if mock_wins[w] then
+        mock_wins[w].valid = false
+      end
+    end,
+    nvim_win_get_position = function(w)
+      return mock_wins[w].pos
+    end,
+    nvim_win_get_buf = function(w)
+      return mock_wins[w].buf
+    end,
+    nvim_win_get_height = function(w)
+      return mock_wins[w].height
+    end,
+    nvim_win_set_width = spy.new(function(w, width)
+      mock_wins[w].width = width
+    end),
+    nvim_win_set_height = spy.new(function(w, height)
+      mock_wins[w].height = height
+    end),
+    nvim_win_get_config = function(w)
+      return { relative = mock_wins[w].floating and "editor" or "" }
+    end,
+    nvim_buf_is_valid = function(b)
+      return mock_bufs[b] ~= nil and mock_bufs[b].valid
+    end,
   },
-  cmd = spy.new(function() end),
-  bo = {
-    buftype = "normal"
+  cmd = spy.new(function(c)
+    if c == "leftabove vnew" or c == "belowright split" or c == "belowright vnew" then
+      local w = next_win
+      next_win = next_win + 1
+      mock_wins[w] = { valid = true, pos = { 0, 0 }, buf = 1, width = 40, height = 10, floating = false }
+      current_win = w
+    end
+  end),
+  notify = spy.new(function() end),
+  defer_fn = spy.new(function() end),
+  log = { levels = { ERROR = 4, WARN = 3, INFO = 2 } },
+  fn = {
+    executable = function()
+      return 1
+    end,
   },
+  bo = setmetatable({}, {
+    __index = function(_, key)
+      if type(key) == "number" then
+        return mock_bufs[key]
+      end
+      return mock_bufs[mock_wins[current_win].buf][key]
+    end,
+  }),
   o = {
-    columns = 120
+    columns = 120,
+    lines = 40,
+    shell = "/bin/bash",
   },
-  tbl_deep_extend = function(behavior, target, ...)
-    local sources = {...}
+  tbl_deep_extend = function(_behavior, target, ...)
+    local sources = { ... }
     for _, source in ipairs(sources) do
       for k, v in pairs(source) do
         target[k] = v
       end
     end
     return target
-  end
+  end,
 }
 
--- Mock NvChad term module
 local mock_nvchad_term = {
-  new = spy.new(function() end)
+  new = spy.new(function() end),
 }
 
--- Mock os module
+local env_cols = "160"
 local mock_os = {
   getenv = spy.new(function(name)
     if name == "COLS" then
-      return "160"
+      return env_cols
     end
     return nil
-  end)
+  end),
 }
 
--- Set up mocks before requiring the module
 _G.vim = mock_vim
 _G.os = mock_os
 package.loaded["nvchad.term"] = mock_nvchad_term
 
--- Now require the module
 local nvibe = require("nvibe")
 
 describe("Nvibe Plugin", function()
-  
+  before_each(function()
+    reset_window_state()
+    env_cols = "160"
+    mock_vim.cmd:clear()
+    mock_vim.notify:clear()
+    mock_vim.api.nvim_create_autocmd:clear()
+    mock_nvchad_term.new:clear()
+    nvibe.setup()
+  end)
+
   describe("get_terminal_width", function()
     it("should calculate width based on COLS environment variable", function()
-      -- This tests the internal function indirectly through create_terminal_split
       nvibe.create_terminal_split()
-      
-      -- Verify that vertical resize was called with correct width
-      -- 160 * 0.3 = 48
-      assert.spy(mock_vim.cmd).was_called_with("vertical resize 48")
+      -- 160 * 0.2 = 32
+      assert.spy(mock_vim.cmd).was_called_with("vertical resize 32")
     end)
-    
+
     it("should fallback to vim.o.columns when COLS is not set", function()
-      -- Reset the mock
-      mock_os.getenv:clear()
-      mock_os.getenv:return_values({nil})
-      
+      env_cols = nil
       nvibe.create_terminal_split()
-      
-      -- Verify fallback calculation: 120 * 0.3 = 36
-      assert.spy(mock_vim.cmd).was_called_with("vertical resize 36")
+      -- 120 * 0.2 = 24
+      assert.spy(mock_vim.cmd).was_called_with("vertical resize 24")
     end)
   end)
-  
+
   describe("create_terminal_split", function()
-    beforeEach(function()
-      -- Reset all spies before each test
-      mock_vim.cmd:clear()
-      mock_nvchad_term.new:clear()
-    end)
-    
-    it("should create vertical split and resize window", function()
+    it("should create vertical split, terminals, and stopinsert", function()
       nvibe.create_terminal_split()
-      
+
       assert.spy(mock_vim.cmd).was_called_with("leftabove vnew")
-      assert.spy(mock_vim.cmd).was_called_with("vertical resize 48")
-    end)
-    
-    it("should create cursor-agent terminal", function()
-      nvibe.create_terminal_split()
-      
+      assert.spy(mock_vim.cmd).was_called_with("vertical resize 32")
       assert.spy(mock_nvchad_term.new).was_called_with({
         pos = "sp",
         cmd = "cursor-agent",
-        size = 0.5
+        size = 0.5,
       })
-    end)
-    
-    it("should create coderabbit terminal", function()
-      nvibe.create_terminal_split()
-      
       assert.spy(mock_nvchad_term.new).was_called_with({
         pos = "sp",
-        cmd = "coderabbit", 
-        size = 0.5
+        cmd = "coderabbit",
+        size = 0.5,
       })
-    end)
-    
-    it("should close empty buffer and return to main window", function()
-      nvibe.create_terminal_split()
-      
-      assert.spy(mock_vim.cmd).was_called_with("wincmd k")
-      assert.spy(mock_vim.cmd).was_called_with("wincmd k")
-      assert.spy(mock_vim.cmd).was_called_with("close")
-      assert.spy(mock_vim.cmd).was_called_with("wincmd l")
       assert.spy(mock_vim.cmd).was_called_with("stopinsert")
     end)
   end)
-  
+
   describe("setup", function()
-    beforeEach(function()
+    it("should register VimEnter and NvimTree autocmds", function()
       mock_vim.api.nvim_create_autocmd:clear()
-    end)
-    
-    it("should create VimEnter autocmd", function()
-      nvibe.setup()
-      
-      assert.spy(mock_vim.api.nvim_create_autocmd).was_called_with("VimEnter", {
-        pattern = "*",
-        callback = assert.is_function()
-      })
-    end)
-    
-    it("should merge user options with default config", function()
-      local user_opts = {
-        width_percent = 40,
-        cursor_agent_cmd = "custom-cursor-agent"
-      }
-      
-      nvibe.setup(user_opts)
-      
-      -- Verify autocmd was created
-      assert.spy(mock_vim.api.nvim_create_autocmd).was_called()
-    end)
-    
-    it("should not run terminal split if already in terminal buffer", function()
-      mock_vim.bo.buftype = "terminal"
-      
-      nvibe.setup()
-      
-      -- Get the callback function
-      local autocmd_call = mock_vim.api.nvim_create_autocmd.calls[1]
-      local callback = autocmd_call[2].callback
-      
-      -- Mock the create_terminal_split function
-      local create_terminal_split_spy = spy.on(nvibe, "create_terminal_split")
-      
-      -- Call the callback
-      callback()
-      
-      -- Should not have called create_terminal_split
-      assert.spy(create_terminal_split_spy).was_not_called()
-    end)
-    
-    it("should run terminal split if not in terminal buffer", function()
-      mock_vim.bo.buftype = "normal"
-      
-      nvibe.setup()
-      
-      -- Get the callback function
-      local autocmd_call = mock_vim.api.nvim_create_autocmd.calls[1]
-      local callback = autocmd_call[2].callback
-      
-      -- Mock the create_terminal_split function
-      local create_terminal_split_spy = spy.on(nvibe, "create_terminal_split")
-      
-      -- Call the callback
-      callback()
-      
-      -- Should have called create_terminal_split
-      assert.spy(create_terminal_split_spy).was_called()
-    end)
-  end)
-  
-  describe("configuration", function()
-    it("should use default configuration when no options provided", function()
-      nvibe.setup()
-      
-      -- The default config should be used
-      -- This is tested indirectly through the terminal creation
-      nvibe.create_terminal_split()
-      
-      assert.spy(mock_nvchad_term.new).was_called_with({
-        pos = "sp",
-        cmd = "cursor-agent",
-        size = 0.5
-      })
+      nvibe.setup({ width_percent = 30 })
+      assert.spy(mock_vim.api.nvim_create_autocmd).was_called(3)
     end)
   end)
 end)

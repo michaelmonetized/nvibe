@@ -1,0 +1,8 @@
+.DS_Store
+*.swp
+*.swo
+.busted
+coverage.json
+luacov.*.out
+.env
+__pycache__/
